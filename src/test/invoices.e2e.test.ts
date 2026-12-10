@@ -8,7 +8,9 @@ import {
 	EventBus,
 	ID,
 	mergeConfig,
-	RequestContextService
+	RequestContextService,
+	TransactionalConnection,
+	type VendureLogger
 } from '@vendure/core';
 import {
 	createTestEnvironment,
@@ -21,7 +23,9 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PDFDocument } from 'pdf-lib';
-import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { loggerCtx } from '../constants';
+import { It4BillingInvoice } from '../entities/invoice.entity';
 import { It4BillingInvoiceEvent } from '../events';
 import { nifCheckDigit } from '../nif';
 import { It4BillingPlugin } from '../plugin';
@@ -39,7 +43,35 @@ const storageDir = mkdtempSync(path.join(tmpdir(), 'it4billing-e2e-'));
 const storage = new LocalInvoiceStorageStrategy(storageDir);
 const PASSWORD = fake.password;
 let breakPrices = false;
+// When set, the invoiceLines strategy throws an error with this message.
+let strategyError: string | undefined;
 let customersSeeInvoices = true;
+
+// What log monitoring receives: the error logs of the whole run.
+const errorLogs: string[] = [];
+const warnLogs: string[] = [];
+let brokenLogger = false;
+class ErrorRecorder implements VendureLogger {
+	private broken(context?: string) {
+		if (brokenLogger && context === loggerCtx) throw new Error('the logger is broken');
+	}
+	error(message: string, context?: string) {
+		this.broken(context);
+		errorLogs.push(message);
+	}
+	warn(message: string, context?: string) {
+		this.broken(context);
+		warnLogs.push(message);
+	}
+	info(_message: string, context?: string) {
+		this.broken(context);
+	}
+	verbose() {}
+	debug() {}
+}
+const logger = new ErrorRecorder();
+const errorsFor = (orderCode: string) => errorLogs.filter((m) => m.includes(orderCode));
+const warningsFor = (orderCode: string) => warnLogs.filter((m) => m.includes(orderCode));
 
 // NIFs are computed from arbitrary prefixes: no real taxpayer is written here.
 const nif = (firstEight: string) => `${firstEight}${nifCheckDigit(firstEight)}`;
@@ -51,6 +83,7 @@ const TAX_BY_RATE: Record<number, It4BillingTaxType> = {
 
 const env = createTestEnvironment(
 	mergeConfig(testConfig, {
+		logger,
 		paymentOptions: { paymentMethodHandlers: [dummyPaymentHandler] },
 		customFields: { Address: [{ name: 'nif', type: 'string', nullable: true }] },
 		plugins: [
@@ -78,8 +111,9 @@ const env = createTestEnvironment(
 					},
 					taxRatePercent: 23
 				},
-				invoiceLines: (_ctx, order) =>
-					order.lines.map((line) => ({
+				invoiceLines: (_ctx, order) => {
+					if (strategyError) throw new Error(strategyError);
+					return order.lines.map((line) => ({
 						article: {
 							reference: `T-${line.productVariant.sku}`,
 							name: line.productVariant.name || line.productVariant.sku,
@@ -90,7 +124,8 @@ const env = createTestEnvironment(
 						},
 						quantity: line.quantity,
 						discountPercent: 0
-					}))
+					}));
+				}
 			})
 		]
 	})
@@ -169,6 +204,14 @@ async function waitFor(
 		if (rec && done(rec)) return rec;
 		if (Date.now() > until) throw new Error(`Timeout for ${orderCode}: ${JSON.stringify(rec)}`);
 		await sleep(100);
+	}
+}
+
+async function waitUntil(done: () => boolean, timeoutMs = 20000): Promise<void> {
+	const until = Date.now() + timeoutMs;
+	while (!done()) {
+		if (Date.now() > until) throw new Error('Timeout waiting for a condition');
+		await sleep(50);
 	}
 }
 
@@ -315,7 +358,7 @@ beforeAll(async () => {
 	await server.init({
 		initialData,
 		productsCsvPath: path.join(__dirname, 'fixtures/products.csv'),
-		customerCount: 30
+		customerCount: 40
 	});
 	await adminClient.asSuperAdmin();
 	server.app
@@ -473,6 +516,8 @@ describe('failures', () => {
 		const rec = await waitFor(code, (r) => r.status === 'issued');
 		expect(rec.attempts).toBe(2);
 		expect(fake.saves - saves).toBe(1);
+		// An automatic retry is not an error: nobody has to act.
+		expect(errorsFor(code)).toEqual([]);
 	});
 
 	test('after the automatic retries, it stops as failed and reports it', async () => {
@@ -489,7 +534,168 @@ describe('failures', () => {
 		expect(rec.attempts).toBe(2);
 		expect(fake.saves).toBe(saves);
 		expect(events.some((e) => e.type === 'failed' && e.invoice?.orderCode === code)).toBe(true);
+		expect(errorsFor(code)).toEqual([
+			expect.stringMatching(
+				new RegExp(
+					`^Invoice failed for order ${code} \\(error\\): TransportError: POST \\S+ answered 503$`
+				)
+			)
+		]);
 		expect((await request(code)).status).toBe('PREPARING');
+	});
+
+	test('a stop is logged as an error with the order code, in the same words for the same cause', async () => {
+		const taxNumber = nif('70123456');
+		fake.clients.push({
+			id: '920',
+			name: 'Logged Company, Lda',
+			fiscalName: 'Logged Company, Lda',
+			nif: taxNumber,
+			address: 'Rua do Registo, 3',
+			postalCode: '3000-003',
+			city: 'Coimbra',
+			country: 'Portugal'
+		});
+		const customer = await newCustomer(taxNumber);
+		const orders = [
+			await placeOrder(customer, [['BOX-1', 1]]),
+			await placeOrder(customer, [['ACC-1', 1]])
+		];
+		for (const { code } of orders) {
+			// IT4Billing answers 500 when the customer is opened, on every attempt.
+			fake.failOnce({ match: 'Client', status: 500 });
+			fake.failOnce({ match: 'Client', status: 500 });
+			await request(code);
+			await waitFor(code, (r) => r.status === 'pending' && !!r.lastError);
+			expect(errorsFor(code)).toEqual([]);
+			await server.app.get(It4BillingService).processDue();
+			await waitFor(code, (r) => r.status === 'failed');
+		}
+
+		const [first, second] = orders.map(({ code }) => errorsFor(code));
+		expect(first).toEqual([
+			`Invoice failed for order ${orders[0].code} (error): TransportError: GET Client?Id=920 answered 500`
+		]);
+		expect(second).toEqual([first[0].replace(orders[0].code, orders[1].code)]);
+		const logged = [...first, ...second].join('\n');
+		for (const personal of [taxNumber, customer.emailAddress, 'Logged Company', 'Rua do Registo']) {
+			expect(logged).not.toContain(personal);
+		}
+	});
+
+	test('the error log carries the class of a validation message, never its text', async () => {
+		const taxNumber = nif('71234567');
+		const customer = await newCustomer(taxNumber, { postalCode: '' });
+		const { code } = await placeOrder(customer, [['BOX-1', 1]]);
+		await request(code);
+		const rec = await waitFor(code, (r) => r.status === 'failed');
+		expect(rec.lastError).toContain('Preencha os campos obrigatórios');
+		expect(errorsFor(code)).toEqual([
+			`Invoice failed for order ${code} (error): ValidationMessageError`
+		]);
+		expect(errorLogs.join('\n')).not.toContain('Preencha');
+	});
+
+	test('the error log carries the class of an error from a strategy, never its message', async () => {
+		const taxNumber = nif('72345678');
+		const customer = await newCustomer(taxNumber);
+		const { code } = await placeOrder(customer, [['BOX-1', 1]]);
+		strategyError = taxNumber;
+		try {
+			await request(code);
+			const rec = await waitFor(code, (r) => r.status === 'failed');
+			expect(rec.lastError).toContain(taxNumber);
+		} finally {
+			strategyError = undefined;
+		}
+		expect(errorsFor(code)).toEqual([`Invoice failed for order ${code} (error): Error`]);
+		expect([...errorLogs, ...warnLogs].join('\n')).not.toContain(taxNumber);
+	});
+
+	test('a dry run that fails is a warning, and a real invoice that fails stays an error', async () => {
+		const customer = await newCustomer(nif('75456789'));
+		const { code } = await placeOrder(customer, [['BOX-1', 1]]);
+		strategyError = 'strategy failed';
+		try {
+			await adminClient.query(
+				gql`
+					mutation ($code: String!) {
+						requestIt4billingInvoice(orderCode: $code, dryRun: true) {
+							status
+						}
+					}
+				`,
+				{ code }
+			);
+			await waitFor(code, (r) => r.status === 'failed');
+			expect(warningsFor(code)).toEqual([
+				`Invoice failed for order ${code} (error) (dry run): Error`
+			]);
+			expect(errorsFor(code)).toEqual([]);
+
+			await request(code);
+			await waitFor(code, (r) => r.status === 'failed' && !!errorsFor(code).length);
+			expect(errorsFor(code)).toEqual([`Invoice failed for order ${code} (error): Error`]);
+			expect(warningsFor(code)).toHaveLength(1);
+		} finally {
+			strategyError = undefined;
+		}
+	});
+
+	test('a dry run with a refused login pauses the queue and is logged as an error', async () => {
+		const customer = await newCustomer(nif('77567890'));
+		const { code } = await placeOrder(customer, [['BOX-1', 1]]);
+		const logins = fake.logins;
+		fake.password = 'changed-by-someone';
+		try {
+			await adminClient.query(
+				gql`
+					mutation ($code: String!) {
+						requestIt4billingInvoice(orderCode: $code, dryRun: true) {
+							status
+						}
+					}
+				`,
+				{ code }
+			);
+			const rec = await waitFor(code, (r) => r.status === 'failed');
+			expect(rec.failureReason).toBe('login_refused');
+			expect(fake.logins - logins).toBe(1);
+			expect(events.some((e) => e.type === 'queue_paused' && e.invoice?.orderCode === code)).toBe(
+				true
+			);
+			expect(errorsFor(code)).toEqual([
+				`Invoice failed for order ${code} (login_refused) (dry run): LoginFailedError`
+			]);
+			expect(warningsFor(code)).toEqual([]);
+		} finally {
+			fake.password = PASSWORD;
+			await adminClient.query(gql`
+				mutation {
+					resumeIt4billingQueue {
+						paused
+					}
+				}
+			`);
+		}
+	});
+
+	test('a logger that throws does not stop the event about the failure', async () => {
+		const customer = await newCustomer(nif('74567890'));
+		const { code } = await placeOrder(customer, [['BOX-1', 1]]);
+		strategyError = 'strategy failed';
+		brokenLogger = true;
+		try {
+			await request(code);
+			await waitFor(code, (r) => r.status === 'failed');
+			await waitUntil(() =>
+				events.some((e) => e.type === 'failed' && e.invoice?.orderCode === code)
+			);
+		} finally {
+			brokenLogger = false;
+			strategyError = undefined;
+		}
+		expect(errorsFor(code)).toEqual([]);
 	});
 
 	test('a total that does not match the order is never saved', async () => {
@@ -502,6 +708,13 @@ describe('failures', () => {
 			const rec = await waitFor(code, (r) => r.status === 'failed');
 			expect(rec.failureReason).toBe('total_mismatch');
 			expect(rec.attempts).toBe(1);
+			expect(errorsFor(code)).toEqual([
+				expect.stringMatching(
+					new RegExp(
+						`^Invoice failed for order ${code} \\(total_mismatch\\): Error: IT4Billing total`
+					)
+				)
+			]);
 		} finally {
 			breakPrices = false;
 		}
@@ -522,6 +735,11 @@ describe('failures', () => {
 		expect(events.some((e) => e.type === 'needs_review' && e.invoice?.orderCode === code)).toBe(
 			true
 		);
+		expect(errorsFor(code)).toEqual([
+			expect.stringMatching(
+				new RegExp(`^Invoice needs_review for order ${code} \\(save_unknown\\): TransportError: `)
+			)
+		]);
 
 		await server.app.get(It4BillingService).processDue();
 		await request(code);
@@ -544,6 +762,27 @@ describe('failures', () => {
 		expect((await request(code)).status).toBe('PREPARING');
 	});
 
+	test('a worker that stopped while saving leaves the invoice for review, logged as an error', async () => {
+		const customer = await newCustomer(nif('71234567'));
+		const { code } = await placeOrder(customer, [['BOX-1', 1]]);
+		await request(code);
+		const rec = await waitFor(code, (r) => r.status === 'issued');
+		// As a worker that died after sending the save request leaves it.
+		await server.app
+			.get(TransactionalConnection)
+			.rawConnection.createQueryBuilder()
+			.update(It4BillingInvoice)
+			.set({ status: 'saving', updatedAt: new Date(Date.now() - 24 * 60 * 60 * 1000) })
+			.where('id = :id', { id: String(rec.id).replace(/^T_/, '') })
+			.execute();
+
+		await server.app.get(It4BillingService).processDue();
+		expect((await waitFor(code, () => true)).status).toBe('needs_review');
+		expect(errorsFor(code)).toEqual([
+			`Invoice needs_review for order ${code}: The worker stopped while saving the document`
+		]);
+	});
+
 	test('a refused login pauses the queue until an administrator resumes it', async () => {
 		const customer = await newCustomer(nif('58901234'));
 		const first = await placeOrder(customer, [['BOX-1', 1]]);
@@ -556,6 +795,10 @@ describe('failures', () => {
 			expect(rec.failureReason).toBe('login_refused');
 			expect(fake.logins - logins).toBe(1);
 			expect(events.some((e) => e.type === 'queue_paused')).toBe(true);
+			// IT4Billing's own text stays out of the log: only the class of the error.
+			expect(errorsFor(first.code)).toEqual([
+				`Invoice failed for order ${first.code} (login_refused): LoginFailedError`
+			]);
 
 			await request(second.code);
 			await sleep(1500);
@@ -578,6 +821,27 @@ describe('failures', () => {
 		await waitFor(second.code, (r) => r.status === 'issued');
 		expect((await waitFor(first.code, () => true)).status).toBe('failed');
 		expect(fake.logins - logins).toBe(2);
+	});
+
+	test('an error after issuing is logged with its class, never its message', async () => {
+		const taxNumber = nif('74678901');
+		const customer = await newCustomer(taxNumber);
+		const { code } = await placeOrder(customer, [['BOX-1', 1]]);
+		const service = server.app.get(It4BillingService) as unknown as {
+			publish: (...args: unknown[]) => Promise<void>;
+		};
+		const publish = vi.spyOn(service, 'publish').mockImplementation(async (_ctx, type) => {
+			if (type === 'pdf_missing') throw new Error(`publish failed for ${taxNumber}`);
+		});
+		fake.failOnce({ match: 'PdfPreview.ashx', status: 500 });
+		try {
+			await request(code);
+			await waitUntil(() => errorsFor(code).length > 0);
+		} finally {
+			publish.mockRestore();
+		}
+		expect(errorsFor(code)).toEqual([`After issuing ${code}: Error`]);
+		expect([...errorLogs, ...warnLogs].join('\n')).not.toContain(taxNumber);
 	});
 
 	test('a PDF that cannot be fetched leaves the invoice issued, reported, and not printed again', async () => {
@@ -876,6 +1140,77 @@ describe('existing customers', () => {
 		await waitFor(code, (r) => r.status === 'issued');
 		expect(fake.clientUpdates).toBe(updates);
 		expect(fake.clients.filter((c) => c.nif === taxNumber)).toHaveLength(1);
+	});
+
+	/** A customer already in IT4Billing with the data of the last customer created here. */
+	const seedMatching = (taxNumber: string, id: string, hiddenFromList = false) =>
+		fake.clients.push({
+			id,
+			name: `Example Company ${nextCustomer}`,
+			fiscalName: `Example Company ${nextCustomer}`,
+			nif: taxNumber,
+			address: 'Rua de Exemplo, 1',
+			postalCode: '1000-001',
+			city: 'Lisboa',
+			country: 'Portugal',
+			hiddenFromList
+		});
+
+	test('an existing customer beyond the first page is found by searching the list for its NIF', async () => {
+		const taxNumber = nif('72345678');
+		const customer = await newCustomer(taxNumber);
+		seedMatching(taxNumber, '912');
+		// With one row per page, this older customer fills the first page of the unfiltered list.
+		fake.clients.push({
+			id: '1',
+			name: 'Earlier Customer, Lda',
+			fiscalName: 'Earlier Customer, Lda',
+			nif: nif('75678901'),
+			address: 'Rua Antiga, 1',
+			postalCode: '2000-002',
+			city: 'Santarém',
+			country: 'Portugal'
+		});
+		const { code } = await placeOrder(customer, [['BOX-1', 1]]);
+		const from = fake.requests.length;
+		fake.clientPageSize = 1;
+		try {
+			await request(code);
+			await waitFor(code, (r) => r.status === 'issued');
+		} finally {
+			fake.clientPageSize = 20;
+		}
+		const seen = fake.requests.slice(from);
+		const form = seen.findIndex((r) => r.path === 'Client');
+		expect(seen.filter((r) => r.path === 'Client')).toHaveLength(1);
+		expect(seen.slice(form - 3, form + 1)).toEqual([
+			{ method: 'GET', path: 'Clients/List', control: undefined },
+			{ method: 'POST', path: 'Clients/List', control: undefined },
+			{
+				method: 'POST',
+				path: 'Clients/List',
+				control: expect.stringMatching(/^ctl00\$Content\$GridView1\$ctl\d+\$UpdateBtn$/)
+			},
+			{ method: 'GET', path: 'Client', control: undefined }
+		]);
+		expect(fake.documents.at(-1)!.clientId).toBe('912');
+	});
+
+	test('a customer missing from the customer list searched by its NIF fails, and nothing is issued', async () => {
+		const taxNumber = nif('74567890');
+		const customer = await newCustomer(taxNumber);
+		seedMatching(taxNumber, '913', true);
+		const { code } = await placeOrder(customer, [['BOX-1', 1]]);
+		const saves = fake.saves;
+
+		await request(code);
+		await waitFor(code, (r) => r.status === 'pending' && !!r.lastError);
+		await server.app.get(It4BillingService).processDue();
+		await waitFor(code, (r) => r.status === 'failed');
+		expect(fake.saves).toBe(saves);
+		expect(errorsFor(code)).toEqual([
+			`Invoice failed for order ${code} (error): UnexpectedPageError: Customer 913 is not in the customer list searched by its NIF`
+		]);
 	});
 });
 

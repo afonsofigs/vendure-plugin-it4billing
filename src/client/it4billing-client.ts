@@ -15,7 +15,7 @@ import {
 	ValidationMessageError
 } from './errors';
 import { WebForm } from './form';
-import { HttpSession, isLoginUrl, type RequestLog } from './http';
+import { HttpSession, isLoginUrl, type HttpResponse, type RequestLog } from './http';
 import { formatCents, formatDate, formatDecimal, parseAmount } from './money';
 import { DEFAULT_USER_AGENT } from '../constants';
 
@@ -44,6 +44,9 @@ export interface ClientRecord {
 	/** The suggestion exactly as IT4Billing returned it; the document form expects it verbatim. */
 	suggestion: string;
 }
+
+/** What identifies a customer's form: its id, and the NIF that finds it in the customer list. */
+export type ClientKey = Pick<ClientRecord, 'id' | 'nif'>;
 
 /** A customer's billing data as stored in IT4Billing. */
 export interface ClientDetails {
@@ -187,8 +190,8 @@ export class It4BillingClient {
 	// ---- Writes ----------------------------------------------------------------------------
 
 	/** Reads a customer's billing data from its form. Read only: nothing is saved. */
-	async getClient(id: string): Promise<ClientDetails> {
-		const { form } = await this.open(`Client?Id=${encodeURIComponent(id)}`);
+	async getClient(client: ClientKey): Promise<ClientDetails> {
+		const { form } = await this.openClient(client);
 		const v = (name: string) => form.value(`ctl00$Content$${name}`).trim();
 		const countryValue = v('Ddlcountries');
 		return {
@@ -203,9 +206,9 @@ export class It4BillingClient {
 	}
 
 	/** Updates an existing customer's name and address. The NIF is never changed. */
-	async updateClient(id: string, details: BillingDetails): Promise<void> {
+	async updateClient(client: ClientKey, details: BillingDetails): Promise<void> {
 		this.assertWritable('update a customer');
-		const page = await this.open(`Client?Id=${encodeURIComponent(id)}`);
+		const page = await this.openClient(client);
 		this.fillClient(page.form, details);
 		await this.saveForm(page, 'ctl00$Content$SaveClient');
 	}
@@ -382,6 +385,35 @@ export class It4BillingClient {
 		};
 	}
 
+	/**
+	 * A customer's form, opened with "edit" on its row of the customer list filtered by its NIF:
+	 * IT4Billing answers 500 to the form's URL until then. The row is chosen by id, since several
+	 * customers can share a NIF.
+	 */
+	private async openClient({ id, nif }: ClientKey): Promise<Page> {
+		const list = await this.open('Clients/List');
+		list.form.set('ctl00$Content$tsearch', nif);
+		const search = this.withEventTarget(list.form.fields(), '');
+		search.push(['ctl00$Content$bsearch', list.form.value('ctl00$Content$bsearch')]);
+		const found = this.toPage(await this.http.post(list.path, search));
+		const idField = found.form.root
+			.querySelectorAll('input')
+			.map((el) => el.getAttribute('name') ?? '')
+			.find((name) => name.endsWith('$__id$Literal1') && found.form.value(name).trim() === id);
+		const edit = idField && `${idField.slice(0, -'__id$Literal1'.length)}UpdateBtn`;
+		if (!edit || !found.form.root.toString().includes(`'${edit}'`)) {
+			throw new UnexpectedPageError(
+				`Customer ${id} is not in the customer list searched by its NIF`
+			);
+		}
+		const res = await this.http.post(found.path, this.withEventTarget(found.form.fields(), edit));
+		const page = this.toPage(res);
+		if (page.path !== `Client?Id=${encodeURIComponent(id)}`) {
+			throw new UnexpectedPageError(`"Edit" on customer ${id} opened an unexpected page`);
+		}
+		return page;
+	}
+
 	/** "Criar" on a list page, then the empty form it leads to. */
 	private async openCreateForm(listPath: string, formPath: string): Promise<Page> {
 		const list = await this.open(listPath);
@@ -403,7 +435,11 @@ export class It4BillingClient {
 	}
 
 	private async open(path: string): Promise<Page> {
-		const res = await this.http.get(path);
+		return this.toPage(await this.http.get(path));
+	}
+
+	/** The page a response shows, which becomes the current page of the session. */
+	private toPage(res: HttpResponse): Page {
 		const relative = new URL(res.url).pathname.replace(/^\/[^/]+\//, '') + new URL(res.url).search;
 		const page = { path: relative, form: new WebForm(res.text()) };
 		this.page = page;

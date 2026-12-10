@@ -18,10 +18,12 @@ import {
 import { randomUUID } from 'node:crypto';
 import {
 	It4BillingClient,
+	It4BillingError,
 	LoginFailedError,
 	SessionExpiredError,
 	TransportError,
 	UnexpectedPageError,
+	ValidationMessageError,
 	type ClientDetails,
 	type ClientRecord,
 	countryName
@@ -294,7 +296,10 @@ export class It4BillingService implements OnModuleInit {
 					status: 'needs_review',
 					lastError: 'The worker stopped while saving the document'
 				});
-				if (updated) await this.publish(c, 'needs_review', updated, updated.lastError ?? '');
+				if (updated) {
+					this.logStopped(updated, updated.lastError ?? '');
+					await this.publish(c, 'needs_review', updated, updated.lastError ?? '');
+				}
 			}
 		}
 		for (const invoice of await this.repo(c).find({ where: { status: 'pending' } })) {
@@ -355,11 +360,11 @@ export class It4BillingService implements OnModuleInit {
 			let customer: ClientRecord | undefined = await client.findClientByNif(billing.nif);
 			if (customer) {
 				// The customer may have moved or renamed the company since the last invoice.
-				const changed = clientDifferences(await client.getClient(customer.id), billing);
+				const changed = clientDifferences(await client.getClient(customer), billing);
 				if (changed.length && dryRun) {
 					wouldUpdate.push(`customer with NIF ${billing.nif}: ${changed.join(', ')}`);
 				} else if (changed.length) {
-					await client.updateClient(customer.id, billing);
+					await client.updateClient(customer, billing);
 					customer = await client.findClientByNif(billing.nif);
 					if (!customer)
 						throw new UnexpectedPageError('The customer disappeared after updating it');
@@ -460,7 +465,7 @@ export class It4BillingService implements OnModuleInit {
 	) {
 		const message = describe(e);
 		if (stage === 'issued') {
-			Logger.error(`After issuing ${invoice.orderCode}: ${message}`, loggerCtx);
+			Logger.error(`After issuing ${invoice.orderCode}: ${describeForLog(e)}`, loggerCtx);
 			return;
 		}
 		if (stage === 'saving') {
@@ -469,6 +474,7 @@ export class It4BillingService implements OnModuleInit {
 				failureReason: 'save_unknown',
 				lastError: message
 			});
+			this.logStopped(updated, describeForLog(e));
 			await this.publish(ctx, 'needs_review', updated, message);
 			return;
 		}
@@ -479,6 +485,7 @@ export class It4BillingService implements OnModuleInit {
 				failureReason: 'login_refused',
 				lastError: message
 			});
+			this.logStopped(updated, describeForLog(e));
 			await this.publish(ctx, 'queue_paused', updated, message);
 			return;
 		}
@@ -499,7 +506,29 @@ export class It4BillingService implements OnModuleInit {
 			failureReason: e instanceof PermanentFailure ? e.reason : 'error',
 			lastError: message
 		});
+		this.logStopped(updated, describeForLog(e));
 		await this.publish(ctx, 'failed', updated, message);
+	}
+
+	/**
+	 * An invoice that stopped, for log monitoring: an error, or a warning for a dry run, which
+	 * issues nothing. A refused login is always an error, because it pauses the queue for the real
+	 * invoices. The order code stays apart from the cause. A logger that throws never stops the
+	 * event that follows.
+	 */
+	private logStopped(invoice: It4BillingInvoice, cause: string) {
+		const reason = invoice.failureReason ? ` (${invoice.failureReason})` : '';
+		const dryRun = invoice.dryRun ? ' (dry run)' : '';
+		const message = `Invoice ${invoice.status} for order ${invoice.orderCode}${reason}${dryRun}: ${cause}`;
+		try {
+			if (invoice.dryRun && invoice.failureReason !== 'login_refused') {
+				Logger.warn(message, loggerCtx);
+			} else {
+				Logger.error(message, loggerCtx);
+			}
+		} catch {
+			// The logger failed; there is nowhere else to report it.
+		}
 	}
 
 	// ---- Administration ----------------------------------------------------------------------
@@ -859,7 +888,11 @@ export class It4BillingService implements OnModuleInit {
 		invoice: It4BillingInvoice | undefined,
 		message: string
 	) {
-		Logger.info(`${type} ${invoice?.orderCode ?? ''}: ${message}`, loggerCtx);
+		try {
+			Logger.info(`${type} ${invoice?.orderCode ?? ''}: ${message}`, loggerCtx);
+		} catch {
+			// The event matters more than its log line.
+		}
 		await this.eventBus.publish(new It4BillingInvoiceEvent(ctx, type, invoice, message));
 	}
 
@@ -901,4 +934,15 @@ export function clientDifferences(stored: ClientDetails, wanted: BillingDetails)
 
 function describe(e: unknown): string {
 	return e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+}
+
+/**
+ * The cause for the error log, without customer data. IT4Billing's own texts (a validation message,
+ * a refused login) and errors from the shop's strategies may quote billing details, so only their
+ * class is logged. The full message stays in `lastError` and in the event.
+ */
+function describeForLog(e: unknown): string {
+	if (e instanceof ValidationMessageError || e instanceof LoginFailedError) return e.name;
+	if (e instanceof It4BillingError || e instanceof PermanentFailure) return describe(e);
+	return e instanceof Error ? e.name : typeof e;
 }

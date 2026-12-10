@@ -13,6 +13,7 @@ export const FAKE_ACCOUNT = '000000000';
 
 const PANEL = 'ctl00$Content$UpdatePanel1';
 const SM = 'ctl00$ScriptManager';
+const SEARCH_LABEL = 'Pesquisar';
 const ROW = (i: number) => `ctl00$Content$GridView1$ctl${String(i).padStart(2, '0')}$`;
 const TAX_RATES: Record<string, number> = { '1': 23, '2': 6, '3': 13, '4': 0 };
 const TAX_OPTIONS: [string, string][] = [
@@ -50,6 +51,8 @@ export interface FakeClient {
 	postalCode: string;
 	city: string;
 	country: string;
+	/** Found by the customer search, but missing from the rows of the customer list. */
+	hiddenFromList?: boolean;
 }
 
 export interface FakeArticle {
@@ -98,6 +101,10 @@ interface Session {
 	loggedIn: boolean;
 	viewState: string;
 	createMode?: 'client' | 'article';
+	/** Customer ids of the rows of the customer list last served, in order. */
+	clientRows?: string[];
+	/** IT4Billing serves customer forms only after "edit" on a row of the customer list. */
+	clientFormsOpen?: boolean;
 	editClientId?: string;
 	articleDraft?: { taxId: string; rows: { taxId: string; priceMilli: number }[]; message?: string };
 	draft?: Draft;
@@ -122,6 +129,12 @@ export class FakeIt4Billing {
 	readonly requests: { method: string; path: string; control?: string }[] = [];
 	saves = 0;
 	clientUpdates = 0;
+	/** Rows on the first page of the customer list, the default of IT4Billing. */
+	clientPageSize = 20;
+	/** Makes "edit" open this customer's form, whatever row was clicked. */
+	editOpens?: string;
+	/** Serves the customer rows without their "edit" links. */
+	hideEditLinks = false;
 	prints = 0;
 	logins = 0;
 	lastUserAgent?: string;
@@ -284,7 +297,47 @@ export class FakeIt4Billing {
 			const target = path === 'Clients/List' ? 'Client' : 'Article';
 			return this.delta(res, [['pageRedirect', '', `/${FAKE_ACCOUNT}/${target}`]]);
 		}
-		const panel = `<a id="Content_bcreate" href="javascript:__doPostBack('ctl00$Content$bcreate','')">Criar</a>`;
+		// A button in the body wins over __EVENTTARGET, as in ASP.NET.
+		const searching = body?.has('ctl00$Content$bsearch');
+		const edit = searching
+			? null
+			: /^ctl00\$Content\$GridView1\$ctl(\d+)\$UpdateBtn$/.exec(control ?? '');
+		if (path === 'Clients/List' && body && edit) {
+			const id = session.clientRows?.[Number(edit[1]) - 2];
+			if (!id) return this.send(res, 500, 'no such row');
+			session.clientFormsOpen = true;
+			return this.redirect(res, `/${FAKE_ACCOUNT}/Client?Id=${this.editOpens ?? id}`);
+		}
+		if (searching && body!.get('ctl00$Content$bsearch') !== SEARCH_LABEL) {
+			return this.send(res, 500, 'invalid search button');
+		}
+		const term = searching ? (body!.get('ctl00$Content$tsearch') ?? '').trim().toLowerCase() : '';
+		let panel = `<a id="Content_bcreate" href="javascript:__doPostBack('ctl00$Content$bcreate','')">Criar</a>
+${input('ctl00$Content$tsearch', term)}
+<input type="submit" name="ctl00$Content$bsearch" value="${SEARCH_LABEL}" id="bsearch" />`;
+		if (path === 'Clients/List') {
+			// Filtered by the search, ordered by id, one page at a time, as IT4Billing lists them.
+			session.clientRows = this.clients
+				.filter((c) => !c.hiddenFromList)
+				.filter((c) => c.nif.includes(term) || c.name.toLowerCase().includes(term))
+				.map((c) => c.id)
+				.sort((a, b) => Number(a) - Number(b))
+				.slice(0, this.clientPageSize);
+			panel += session.clientRows
+				.map((id, i) => {
+					const row = ROW(2 + i);
+					const editLink = this.hideEditLinks
+						? ''
+						: `<a id="UpdateBtn" class="update" href="javascript:__doPostBack('${row}UpdateBtn','')"></a>\n`;
+					return `${editLink}<input name="${row}__id$Literal1" type="text" value="${esc(id)}" readonly="readonly" id="Literal1" class="DDTextBox" />`;
+				})
+				.join('');
+			panel += select(
+				`${ROW(2 + session.clientRows.length)}GridViewPager1$DropDownListPageSize`,
+				[['Tudo', 'Tudo'], ...[20, 40, 60, 80, 100].map((n): [string, string] => [`${n}`, `${n}`])],
+				String(this.clientPageSize)
+			);
+		}
 		return this.page(res, session, path, panel);
 	}
 
@@ -296,6 +349,7 @@ export class FakeIt4Billing {
 		control?: string
 	) {
 		const editId = url.searchParams.get('Id');
+		if (editId && !session.clientFormsOpen) return this.send(res, 500, 'no edit from the list');
 		if (!body && editId) {
 			// Opening an existing customer, as the "edit" action of the list does.
 			const existing = this.clients.find((c) => c.id === editId);

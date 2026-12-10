@@ -210,6 +210,17 @@ should hear about: `failed` (stopped before saving, nothing issued), `needs_revi
 have happened), `pdf_missing` (issued, PDF not stored) and `queue_paused` (login refused). Subscribe
 to it, for example with an `EmailEventListener`, to alert the team.
 
+When an invoice becomes `failed` or `needs_review`, the plugin also logs an error through the
+Vendure `Logger`, so an error tracker wrapped around the logger sees it:
+`Invoice <status> for order <code> (<reason>): <cause>`, where `<status>` is `failed` or
+`needs_review`. The `(<reason>)` part is the failure reason, and is left out when the invoice has
+none (a worker that stopped while saving). The cause is the plugin's own description of the error and
+carries no customer data: messages written by IT4Billing and errors from your strategies are logged
+by their class only, while the IT4Billing id of a customer may appear. The full message stays in the
+invoice record and in the event. Automatic retries are not logged as errors. A dry run that fails is
+logged with `warn` instead of `error`, and `(dry run)` after the reason, except for a refused login
+(`login_refused`), which pauses the queue for the real invoices and is always an error.
+
 ## Storage, database and scheduler
 
 - **PDFs** go through an `InvoiceStorageStrategy` (`save` and `read`). The default,
@@ -273,6 +284,23 @@ A refused login is reported and never retried.
 - An IT4Billing account with a user for the integration
 
 ## Changes
+
+### 0.4.0
+
+- **Breaking:** `It4BillingClient.getClient` and `updateClient` take a `ClientKey`, `{ id, nif }`,
+  instead of the customer's id. The client is exported from the package, so code that calls them
+  with an id must pass the key (a `ClientRecord` from `searchClients` or `findClientByNif` already
+  has both fields).
+- An invoice that becomes `failed` or `needs_review` is logged as an error, with the order code and
+  the failure reason, and without customer data. Before, it was only logged at `info` level, and an
+  error tracker reading the logs did not see it. A dry run that fails is logged as a warning, with
+  " (dry run)" in the message. A logger that throws no longer stops the event that follows. The
+  queue, the states and the events are unchanged.
+- An existing customer's form is opened as the web application does: the customer list is searched
+  for the customer's NIF, and "edit" is clicked on the row with its id. IT4Billing answers 500 to the
+  form's URL until a session has done that, so every order of a customer already in IT4Billing
+  failed. When the row is not found or the form cannot be opened, the invoice fails as before, and
+  nothing is issued with the data the shop has.
 
 ### 0.3.0
 

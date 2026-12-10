@@ -5,9 +5,10 @@ import {
 	ReadOnlyViolationError,
 	SessionExpiredError,
 	TransportError,
+	UnexpectedPageError,
 	type It4BillingClientOptions
 } from '../client';
-import type { RequestLog } from '../client/http';
+import type { HttpSession, RequestLog } from '../client/http';
 import { nifCheckDigit } from '../nif';
 import type { ArticleSpec, BillingDetails } from '../types';
 import { FAKE_ACCOUNT, FakeIt4Billing } from './fake-it4billing';
@@ -116,7 +117,7 @@ describe('It4BillingClient against the fake IT4Billing', () => {
 		const { client } = makeClient();
 		await client.login();
 		const found = (await client.findClientByNif(customer.nif))!;
-		expect(await client.getClient(found.id)).toEqual({
+		expect(await client.getClient(found)).toEqual({
 			fiscalName: customer.name,
 			name: customer.name,
 			streetLine: customer.streetLine,
@@ -130,14 +131,138 @@ describe('It4BillingClient against the fake IT4Billing', () => {
 			postalCode: '4000-001',
 			city: 'Porto'
 		};
-		await client.updateClient(found.id, moved);
-		expect(await client.getClient(found.id)).toMatchObject({
+		await client.updateClient(found, moved);
+		expect(await client.getClient(found)).toMatchObject({
 			streetLine: 'Avenida Nova, 2',
 			city: 'Porto'
 		});
 		expect(fake.clients.filter((c) => c.nif === customer.nif)).toHaveLength(1);
-		await client.updateClient(found.id, customer);
+		await client.updateClient(found, customer);
 		await client.logout();
+	});
+
+	test('a customer form opens only with "edit" on the list, never by its URL alone', async () => {
+		const { client } = makeClient({ readOnly: true });
+		await client.login();
+		const found = (await client.findClientByNif(customer.nif))!;
+		const http = (client as unknown as { http: HttpSession }).http;
+		await http.get('Clients/List');
+		await expect(http.get(`Client?Id=${found.id}`)).rejects.toMatchObject({ status: 500 });
+		expect(await client.getClient(found)).toMatchObject({ name: customer.name });
+		await client.logout();
+	});
+
+	test('opens the form of the customer with that id when several share its NIF', async () => {
+		const shared = nif('52345678');
+		const twin = (id: string, name: string) =>
+			fake.clients.push({
+				id,
+				name,
+				fiscalName: name,
+				nif: shared,
+				address: `Rua ${name}, 1`,
+				postalCode: '1000-001',
+				city: 'Lisboa',
+				country: 'Portugal'
+			});
+		twin('40', 'First Twin, Lda');
+		twin('41', 'Second Twin, Lda');
+		const { client } = makeClient({ readOnly: true });
+		await client.login();
+		expect(await client.getClient({ id: '41', nif: shared })).toMatchObject({
+			name: 'Second Twin, Lda'
+		});
+		expect(await client.getClient({ id: '40', nif: shared })).toMatchObject({
+			name: 'First Twin, Lda'
+		});
+		await expect(client.getClient({ id: '42', nif: shared })).rejects.toThrow(
+			'Customer 42 is not in the customer list searched by its NIF'
+		);
+		await client.logout();
+	});
+
+	describe('"edit" on a customer row', () => {
+		const first = nif('53456789');
+		const second = nif('54567890');
+		const person = (id: string, taxNumber: string, name: string) => ({
+			id,
+			name,
+			fiscalName: name,
+			nif: taxNumber,
+			address: `Rua ${name}, 1`,
+			postalCode: '1000-001',
+			city: 'Lisboa',
+			country: 'Portugal'
+		});
+		const saves = () => fake.requests.filter((r) => r.control === 'ctl00$Content$SaveClient');
+
+		afterEach(() => {
+			fake.editOpens = undefined;
+			fake.hideEditLinks = false;
+		});
+
+		test('an "edit" that opens another customer fails, and nothing is saved', async () => {
+			fake.clients.push(person('60', first, 'Row Owner, Lda'), person('61', second, 'Other, Lda'));
+			const { client } = makeClient();
+			await client.login();
+			fake.editOpens = '61';
+			const updates = fake.clientUpdates;
+			const savesBefore = saves().length;
+			await expect(
+				client.updateClient({ id: '60', nif: first }, { ...customer, nif: first })
+			).rejects.toThrow('"Edit" on customer 60 opened an unexpected page');
+			await expect(client.getClient({ id: '60', nif: first })).rejects.toBeInstanceOf(
+				UnexpectedPageError
+			);
+			expect(fake.clientUpdates).toBe(updates);
+			expect(saves()).toHaveLength(savesBefore);
+			expect(fake.clients.find((c) => c.id === '61')!.name).toBe('Other, Lda');
+			await client.logout();
+		});
+
+		test('a row without its "edit" link is not clicked', async () => {
+			fake.clients.push(person('62', nif('55678901'), 'No Link, Lda'));
+			const { client } = makeClient();
+			await client.login();
+			fake.hideEditLinks = true;
+			const requests = fake.requests.length;
+			await expect(client.getClient({ id: '62', nif: nif('55678901') })).rejects.toBeInstanceOf(
+				UnexpectedPageError
+			);
+			expect(fake.requests.slice(requests).filter((r) => r.control?.endsWith('UpdateBtn'))).toEqual(
+				[]
+			);
+			await client.logout();
+		});
+	});
+
+	test('the fake treats a search button in the body as a search, even with an "edit" event target', async () => {
+		const searched = nif('56789012');
+		fake.clients.push({
+			id: '63',
+			name: 'Searched, Lda',
+			fiscalName: 'Searched, Lda',
+			nif: searched,
+			address: 'Rua Searched, 1',
+			postalCode: '1000-001',
+			city: 'Lisboa',
+			country: 'Portugal'
+		});
+		const { client } = makeClient({ readOnly: true });
+		await client.login();
+		const http = (client as unknown as { http: HttpSession }).http;
+		const list = await http.get('Clients/List');
+		const viewState = /name="__VIEWSTATE"[^>]*value="([^"]*)"/.exec(list.text())![1];
+		const res = await http.post('Clients/List', [
+			['__EVENTTARGET', 'ctl00$Content$GridView1$ctl02$UpdateBtn'],
+			['__EVENTARGUMENT', ''],
+			['__VIEWSTATE', viewState],
+			['ctl00$Content$tsearch', searched],
+			['ctl00$Content$bsearch', 'Pesquisar']
+		]);
+		expect(res.url).toContain('Clients/List');
+		expect(res.text()).toContain('value="63"');
+		expect(res.text()).not.toContain('Client?Id=');
 	});
 
 	test('creates articles with their tax type and net price', async () => {
@@ -218,7 +343,7 @@ describe('It4BillingClient against the fake IT4Billing', () => {
 		await expect(client.saveDocument()).rejects.toBeInstanceOf(ReadOnlyViolationError);
 		await expect(client.createClient(customer)).rejects.toBeInstanceOf(ReadOnlyViolationError);
 		await expect(client.createArticle(box)).rejects.toBeInstanceOf(ReadOnlyViolationError);
-		await expect(client.updateClient(target.id, customer)).rejects.toBeInstanceOf(
+		await expect(client.updateClient(target, customer)).rejects.toBeInstanceOf(
 			ReadOnlyViolationError
 		);
 		await expect(client.printDocument()).rejects.toBeInstanceOf(ReadOnlyViolationError);

@@ -285,6 +285,19 @@ A refused login is reported and never retried.
 
 ## Changes
 
+### 0.4.2
+
+- Creating an article failed with the real IT4Billing ("The page has no update panel UpdatePanel1"),
+  so every order with a product not yet in IT4Billing failed before anything was saved. The parser
+  of 0.4.1 kept the `<div>` that the article page leaves open, which put the page's second update
+  panel inside the first one, and the first update removed it. Pages and update panels are now
+  parsed with parse5, an implementation of the HTML specification parser, so the tree is the one a
+  browser builds. The form's fields are the named fields inside the form, without the disabled
+  ones; if a named field ends up outside the form, which badly closed HTML can cause, the page is
+  refused with an `UnexpectedPageError` instead of sending an incomplete POST. `WebForm.root` is
+  gone: `WebForm` is an internal detail of the client. The test double serves the customer and
+  article pages with the same structure as IT4Billing.
+
 ### 0.4.1
 
 - The form of an existing customer did not open with the real IT4Billing, which writes the quotes of

@@ -42,7 +42,7 @@ Run a single test: `pnpm vitest run -t "substring"`.
   plugin stops the server at startup. Error messages must never contain credentials.
 - `src/nif.ts`: Portuguese NIF normalization and check digit.
 - `src/client/`: the IT4Billing HTTP client. `http.ts` (session cookie, pace, timeout, manual
-  redirects), `form.ts` (the page as a DOM; submits what a browser would), `delta.ts` (UpdatePanel
+  redirects), `form.ts` (the page as a DOM; its fields are the named ones of the form), `delta.ts` (UpdatePanel
   partial responses), `it4billing-client.ts` (login, searches, create customer and article, build,
   save and print documents). Writes are refused when `readOnly` is set.
 - `src/service/invoice.service.ts`: the invoice lifecycle. One record per order (unique order id),

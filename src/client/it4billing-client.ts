@@ -126,7 +126,7 @@ export class It4BillingClient {
 		if (!page.form.has('T_username') || !page.form.has('T_password')) {
 			throw new UnexpectedPageError('The login page has no username or password field');
 		}
-		if (/captcha|recaptcha|hcaptcha|turnstile/i.test(page.form.root.toString())) {
+		if (/captcha|recaptcha|hcaptcha|turnstile/i.test(page.form.html())) {
 			throw new LoginFailedError('The login page asks for a captcha');
 		}
 		page.form.set('T_username', this.options.credentials.username);
@@ -396,10 +396,9 @@ export class It4BillingClient {
 		const search = this.withEventTarget(list.form.fields(), '');
 		search.push(['ctl00$Content$bsearch', list.form.value('ctl00$Content$bsearch')]);
 		const found = this.toPage(await this.http.post(list.path, search));
-		const idField = found.form.root
-			.querySelectorAll('input')
-			.map((el) => el.getAttribute('name') ?? '')
-			.find((name) => name.endsWith('$__id$Literal1') && found.form.value(name).trim() === id);
+		const idField = found.form
+			.names('$__id$Literal1')
+			.find((name) => found.form.value(name).trim() === id);
 		const edit = idField && `${idField.slice(0, -'__id$Literal1'.length)}UpdateBtn`;
 		if (!edit || !found.form.hasPostBackLink(edit)) {
 			throw new UnexpectedPageError(
@@ -499,7 +498,7 @@ export class It4BillingClient {
 
 	/** Sets a text field, refusing values longer than the field accepts. */
 	private fill(f: WebForm, name: string, value: string) {
-		const max = Number(f.root.querySelector(`[name="${name}"]`)?.getAttribute('maxlength'));
+		const max = Number(f.attribute(name, 'maxlength'));
 		if (max > 0 && value.length > max) {
 			throw new It4BillingError(`${name.split('$').pop()} accepts at most ${max} characters`);
 		}

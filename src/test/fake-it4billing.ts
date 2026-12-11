@@ -659,7 +659,12 @@ ${input('ctl00$Content$tsearch', term)}
 <input type="hidden" name="__EVENTVALIDATION" id="__EVENTVALIDATION" value="${token()}" />
 ${capable ? `<script type="text/javascript">Sys.WebForms.PageRequestManager._initialize('${sm}', 'form2', ['t${panelId}','${panelId}'], [], [], 90, '');</script>` : ''}
 <a href="javascript:WebForm_DoPostBackWithOptions(new WebForm_PostBackOptions(&quot;ctl00$Logout&quot;, &quot;&quot;, true, &quot;&quot;, &quot;&quot;, false, true))">Sair</a>
-<div id="${panelId}">${panel}</div>
+${
+	panelId === 'Content_UpdatePanel1'
+		? `<div id="content"><div><div id="${panelId}">${panel}</div></div></div>
+<div id="UpdatePanel1">${INFORMATION_PANEL}</div>`
+		: `<div id="${panelId}">${panel}</div>`
+}
 </form></body></html>`,
 			'text/html; charset=utf-8'
 		);
@@ -669,6 +674,7 @@ ${capable ? `<script type="text/javascript">Sys.WebForms.PageRequestManager._ini
 		session.viewState = token();
 		return this.delta(res, [
 			['updatePanel', 'Content_UpdatePanel1', html],
+			['updatePanel', 'UpdatePanel1', INFORMATION_PANEL],
 			['hiddenField', '__EVENTTARGET', ''],
 			['hiddenField', '__VIEWSTATE', session.viewState],
 			['hiddenField', '__EVENTVALIDATION', token()]
@@ -710,9 +716,16 @@ function loginPanel(error?: string) {
 ${postBackLink('B_ok', 'Entrar', ' id="B_ok"')}`;
 }
 
-/** The Client and Article pages of IT4Billing leave a `<div>` unclosed before `</section>`. */
+/** The second panel of every page, a sibling of the content panel in a browser's tree. */
+const INFORMATION_PANEL = '<div id="InformationPanelSubscription"></div>';
+
+/**
+ * The Client and Article pages of IT4Billing leave a `<div>` unclosed before `</section>`. A
+ * browser closes it there, so the `</div>`s after it close the panel and the second panel stays
+ * outside it.
+ */
 function sloppySection(content: string) {
-	return `<section><div class="content">${content}</section>`;
+	return `<div><section><div class="content">${content}</section></div>`;
 }
 
 function clientPanel(error?: string, c?: FakeClient) {

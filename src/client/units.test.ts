@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { isDelta, parseDelta } from './delta';
+import { UnexpectedPageError } from './errors';
 import { WebForm } from './form';
 import { formatCents, formatDate, formatDecimal, parseAmount } from './money';
 
@@ -126,6 +127,32 @@ describe('WebForm', () => {
 		expect(f.findName('$ArticleNew')).toBe('row$ctl04$ArticleNew');
 		expect(f.value('__VIEWSTATE')).toBe('v&amp;2<');
 		expect(f.value('__EXTRA')).toBe('a&amp;b<');
+	});
+
+	test('nests badly closed markup as a browser does, in the page and in a panel', () => {
+		const panel = '<div><section><div><input name="N" value="a&nbsp;b" /></section></div>';
+		const f = new WebForm(
+			`<form><div id="P1">${panel}</div><div id="P2"><input name="M" value="1" /></div></form>`
+		);
+		const both = `${panel.length}|updatePanel|P1|${panel}|${'<i></i>'.length}|updatePanel|P2|<i></i>|`;
+		f.applyDelta(parseDelta(both));
+		expect(f.fields()).toEqual([['N', 'a b']]);
+	});
+
+	test('refuses a page with a named field outside the form: a stray </div> inside it', () => {
+		const f = new WebForm(
+			'<div><form><input name="__VIEWSTATE" value="v" /></div><input name="__EVENTVALIDATION" value="e" /></form></div>'
+		);
+		expect(() => f.fields()).toThrow(UnexpectedPageError);
+		expect(() => f.fields()).toThrow(/__EVENTVALIDATION/);
+	});
+
+	test('refuses a page with a named field outside the form: a form opened inside a table', () => {
+		const f = new WebForm(
+			'<table><form><input type="hidden" name="__VIEWSTATE" value="v" /></form></table>'
+		);
+		expect(() => f.fields()).toThrow(UnexpectedPageError);
+		expect(() => f.fields()).toThrow(/__VIEWSTATE/);
 	});
 
 	test('reads the ScriptManager id', () => {

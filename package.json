@@ -1,6 +1,6 @@
 {
 	"name": "vendure-plugin-it4billing",
-	"version": "0.4.1",
+	"version": "0.4.2",
 	"description": "Vendure plugin that issues certified invoice-receipts in IT4Billing (Portugal) for orders, without a browser, and stores the PDF for customers to download",
 	"main": "dist/index.js",
 	"types": "dist/index.d.ts",
@@ -77,7 +77,7 @@
 	},
 	"dependencies": {
 		"graphql-tag": "^2.12.7",
-		"node-html-parser": "^7.1.0",
+		"parse5": "^7.3.0",
 		"pdf-lib": "^1.17.1"
 	}
 }

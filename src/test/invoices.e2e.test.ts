@@ -1196,6 +1196,26 @@ describe('existing customers', () => {
 		expect(fake.documents.at(-1)!.clientId).toBe('912');
 	});
 
+	test('an existing customer whose NIF lists one row is opened from that row, and issued', async () => {
+		const taxNumber = nif('79123456');
+		const customer = await newCustomer(taxNumber);
+		seedMatching(taxNumber, '914');
+		const { code } = await placeOrder(customer, [['BOX-1', 1]]);
+		const from = fake.requests.length;
+
+		await request(code);
+		await waitFor(code, (r) => r.status === 'issued');
+		expect(fake.lastClientRows).toEqual(['914']);
+		expect(fake.requests.slice(from).filter((r) => r.control?.endsWith('$UpdateBtn'))).toEqual([
+			{
+				method: 'POST',
+				path: 'Clients/List',
+				control: 'ctl00$Content$GridView1$ctl02$UpdateBtn'
+			}
+		]);
+		expect(fake.documents.at(-1)!.clientId).toBe('914');
+	});
+
 	test('a customer missing from the customer list searched by its NIF fails, and nothing is issued', async () => {
 		const taxNumber = nif('74567890');
 		const customer = await newCustomer(taxNumber);

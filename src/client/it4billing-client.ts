@@ -401,7 +401,7 @@ export class It4BillingClient {
 			.map((el) => el.getAttribute('name') ?? '')
 			.find((name) => name.endsWith('$__id$Literal1') && found.form.value(name).trim() === id);
 		const edit = idField && `${idField.slice(0, -'__id$Literal1'.length)}UpdateBtn`;
-		if (!edit || !found.form.root.toString().includes(`'${edit}'`)) {
+		if (!edit || !found.form.hasPostBackLink(edit)) {
 			throw new UnexpectedPageError(
 				`Customer ${id} is not in the customer list searched by its NIF`
 			);

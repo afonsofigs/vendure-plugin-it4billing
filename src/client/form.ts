@@ -19,7 +19,11 @@ export class WebForm {
 	readonly root: HTMLElement;
 
 	constructor(html: string) {
-		this.root = parse(html, { blockTextElements: { script: true, style: true, textarea: true } });
+		// The Client and Article pages leave a `<div>` unclosed; without this the parser drops the form.
+		this.root = parse(html, {
+			blockTextElements: { script: true, style: true, textarea: true },
+			parseNoneClosedTags: true
+		});
 		if (!this.root.querySelector('form')) {
 			throw new UnexpectedPageError('The page has no form');
 		}
@@ -37,6 +41,17 @@ export class WebForm {
 
 	has(name: string): boolean {
 		return !!this.element(name);
+	}
+
+	/**
+	 * Whether a link on the page posts back to `target`. IT4Billing writes the quotes of these links
+	 * as `&#39;`, so the check reads the decoded `href`, never the HTML.
+	 */
+	hasPostBackLink(target: string): boolean {
+		const href = `javascript:__doPostBack('${target}',`;
+		return this.root
+			.querySelectorAll('a')
+			.some((a) => (a.getAttribute('href') ?? '').startsWith(href));
 	}
 
 	/** The name of the first field whose name ends with `suffix`, for positional grid fields. */
@@ -78,9 +93,9 @@ export class WebForm {
 			options.forEach((o) => o.removeAttribute('selected'));
 			target.setAttribute('selected', 'selected');
 		} else if (tag === 'textarea') {
-			el.set_content(value);
+			el.textContent = escapeHtml(value);
 		} else {
-			el.setAttribute('value', value);
+			el.setAttribute('value', escapeHtml(value));
 		}
 	}
 
@@ -122,7 +137,7 @@ export class WebForm {
 		}
 		for (const [name, value] of delta.hiddenFields) {
 			const el = this.element(name);
-			if (el) el.setAttribute('value', value);
+			if (el) el.setAttribute('value', escapeHtml(value));
 			else this.root.querySelector('form')?.appendChild(hiddenInput(name, value));
 		}
 	}
@@ -163,8 +178,15 @@ export class WebForm {
 	}
 }
 
+/**
+ * The parser stores attribute values and text as HTML and decodes them on every read, so a plain
+ * value goes in escaped: otherwise `&amp;`, `&copy` or `<b>` in it come back changed.
+ */
+function escapeHtml(value: string): string {
+	return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+}
+
 function hiddenInput(name: string, value: string): HTMLElement {
-	const escaped = value.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-	return parse(`<input type="hidden" name="${name}" id="${name}" value="${escaped}" />`)
+	return parse(`<input type="hidden" name="${name}" id="${name}" value="${escapeHtml(value)}" />`)
 		.firstChild as HTMLElement;
 }

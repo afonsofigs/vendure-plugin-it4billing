@@ -67,6 +67,8 @@ describe('WebForm', () => {
 		<select name="S"><option value="1">Um</option><option value="2" selected="selected">Dois</option></select>
 		<textarea name="T">texto</textarea>
 		<div id="P"><input name="row$ctl03$ArticleNew" value="" /></div>
+		<a href="javascript:__doPostBack(&#39;row$ctl02$UpdateBtn&#39;,&#39;&#39;)"></a>
+		<a href="javascript:__doPostBack('row$ctl05$UpdateBtn','')"></a>
 		<script>Sys.WebForms.PageRequestManager._initialize('ctl00$ScriptManager', 'form2', [], [], [], 90, '');</script>
 	</form></body></html>`;
 
@@ -91,15 +93,39 @@ describe('WebForm', () => {
 		expect(() => f.selectByText('S', 'Três')).toThrow();
 	});
 
+	test('submits values with entities or markup in them exactly as they were set', () => {
+		const f = new WebForm(html);
+		const tricky = 'AT&amp;T, Smith &copy Lda, <b>x</b> & "y"';
+		f.set('A', tricky);
+		f.set('T', tricky);
+		expect(f.value('A')).toBe(tricky);
+		expect(f.value('T')).toBe(tricky);
+		expect(f.fields()).toEqual(
+			expect.arrayContaining([
+				['A', tricky],
+				['T', tricky]
+			])
+		);
+	});
+
+	test('finds postback links with the quotes as entities, as IT4Billing writes them, or plain', () => {
+		const f = new WebForm(html);
+		expect(f.hasPostBackLink('row$ctl02$UpdateBtn')).toBe(true);
+		expect(f.hasPostBackLink('row$ctl05$UpdateBtn')).toBe(true);
+		expect(f.hasPostBackLink('row$ctl02$Update')).toBe(false);
+		expect(f.hasPostBackLink('row$ctl03$UpdateBtn')).toBe(false);
+	});
+
 	test('applies a delta to a panel and to hidden fields', () => {
 		const f = new WebForm(html);
 		f.applyDelta(
 			parseDelta(
-				`${'<input name="row$ctl04$ArticleNew" value="" />'.length}|updatePanel|P|<input name="row$ctl04$ArticleNew" value="" />|2|hiddenField|__VIEWSTATE|v2|`
+				`${'<input name="row$ctl04$ArticleNew" value="" />'.length}|updatePanel|P|<input name="row$ctl04$ArticleNew" value="" />|8|hiddenField|__VIEWSTATE|v&amp;2<|8|hiddenField|__EXTRA|a&amp;b<|`
 			)
 		);
 		expect(f.findName('$ArticleNew')).toBe('row$ctl04$ArticleNew');
-		expect(f.value('__VIEWSTATE')).toBe('v2');
+		expect(f.value('__VIEWSTATE')).toBe('v&amp;2<');
+		expect(f.value('__EXTRA')).toBe('a&amp;b<');
 	});
 
 	test('reads the ScriptManager id', () => {

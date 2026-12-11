@@ -285,6 +285,17 @@ A refused login is reported and never retried.
 
 ## Changes
 
+### 0.4.1
+
+- The form of an existing customer did not open with the real IT4Billing, which writes the quotes of
+  the "edit" link on each row as `&#39;`. Every order of a customer already in IT4Billing failed with
+  "Customer ... is not in the customer list searched by its NIF". The link is now read from the
+  decoded `href`, and the test double writes its links as IT4Billing does.
+- Values set on a form are sent exactly as given. Before, a value with `&amp;`, `&copy` or `<` in
+  it was changed (decoded) before it reached IT4Billing.
+- The customer and article pages of IT4Billing have badly closed HTML (a `<div>` is left open), and
+  the parser dropped their form. The parser now tolerates it, so these pages open.
+
 ### 0.4.0
 
 - **Breaking:** `It4BillingClient.getClient` and `updateClient` take a `ClientKey`, `{ id, nif }`,

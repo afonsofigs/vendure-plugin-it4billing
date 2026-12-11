@@ -152,6 +152,21 @@ describe('It4BillingClient against the fake IT4Billing', () => {
 		await client.logout();
 	});
 
+	test('the fake writes postback links as IT4Billing does, with the quotes as entities', async () => {
+		const { client } = makeClient({ readOnly: true });
+		await client.login();
+		const found = (await client.findClientByNif(customer.nif))!;
+		const http = (client as unknown as { http: HttpSession }).http;
+		const list = (await http.get('Clients/List')).text();
+		expect(list).toContain(
+			'href="javascript:__doPostBack(&#39;ctl00$Content$GridView1$ctl02$UpdateBtn&#39;,&#39;&#39;)"'
+		);
+		expect(list).not.toContain("__doPostBack('");
+		expect(await client.getClient(found)).toMatchObject({ name: customer.name });
+		expect(fake.lastClientRows).toEqual([found.id]);
+		await client.logout();
+	});
+
 	test('opens the form of the customer with that id when several share its NIF', async () => {
 		const shared = nif('52345678');
 		const twin = (id: string, name: string) =>
@@ -172,6 +187,7 @@ describe('It4BillingClient against the fake IT4Billing', () => {
 		expect(await client.getClient({ id: '41', nif: shared })).toMatchObject({
 			name: 'Second Twin, Lda'
 		});
+		expect(fake.lastClientRows).toEqual(['40', '41']);
 		expect(await client.getClient({ id: '40', nif: shared })).toMatchObject({
 			name: 'First Twin, Lda'
 		});

@@ -135,6 +135,8 @@ export class FakeIt4Billing {
 	editOpens?: string;
 	/** Serves the customer rows without their "edit" links. */
 	hideEditLinks = false;
+	/** Customer ids of the rows of the customer list last served, to any session. */
+	lastClientRows?: string[];
 	prints = 0;
 	logins = 0;
 	lastUserAgent?: string;
@@ -312,7 +314,7 @@ export class FakeIt4Billing {
 			return this.send(res, 500, 'invalid search button');
 		}
 		const term = searching ? (body!.get('ctl00$Content$tsearch') ?? '').trim().toLowerCase() : '';
-		let panel = `<a id="Content_bcreate" href="javascript:__doPostBack('ctl00$Content$bcreate','')">Criar</a>
+		let panel = `${postBackLink('ctl00$Content$bcreate', 'Criar', ' id="Content_bcreate"')}
 ${input('ctl00$Content$tsearch', term)}
 <input type="submit" name="ctl00$Content$bsearch" value="${SEARCH_LABEL}" id="bsearch" />`;
 		if (path === 'Clients/List') {
@@ -323,12 +325,13 @@ ${input('ctl00$Content$tsearch', term)}
 				.map((c) => c.id)
 				.sort((a, b) => Number(a) - Number(b))
 				.slice(0, this.clientPageSize);
+			this.lastClientRows = session.clientRows;
 			panel += session.clientRows
 				.map((id, i) => {
 					const row = ROW(2 + i);
 					const editLink = this.hideEditLinks
 						? ''
-						: `<a id="UpdateBtn" class="update" href="javascript:__doPostBack('${row}UpdateBtn','')"></a>\n`;
+						: `${postBackLink(`${row}UpdateBtn`, '', ' id="UpdateBtn" class="update"')}\n`;
 					return `${editLink}<input name="${row}__id$Literal1" type="text" value="${esc(id)}" readonly="readonly" id="Literal1" class="DDTextBox" />`;
 				})
 				.join('');
@@ -585,10 +588,10 @@ ${input('ctl00$Content$tsearch', term)}
 			.join('');
 		const footer = saved
 			? ''
-			: `<tr>${input(`${row}ArticleNew`, d.footer.ArticleNew ?? '', ' maxlength="20"')}${input(`${row}DescriptionNew`, d.footer.DescriptionNew ?? '', ' maxlength="150"')}${input(`${row}UnitNew`, d.footer.UnitNew ?? '')}${input(`${row}QuantityNew`, d.footer.QuantityNew ?? '')}${input(`${row}PriceNew`, d.footer.PriceNew ?? '')}${input(`${row}DiscountNew`, d.footer.DiscountNew ?? '')}${select(`${row}TaxNew`, TAX_OPTIONS, d.footer.TaxNew ?? '4')}<a href="javascript:__doPostBack('${row}lnkInsertFooter','')">+</a></tr>`;
+			: `<tr>${input(`${row}ArticleNew`, d.footer.ArticleNew ?? '', ' maxlength="20"')}${input(`${row}DescriptionNew`, d.footer.DescriptionNew ?? '', ' maxlength="150"')}${input(`${row}UnitNew`, d.footer.UnitNew ?? '')}${input(`${row}QuantityNew`, d.footer.QuantityNew ?? '')}${input(`${row}PriceNew`, d.footer.PriceNew ?? '')}${input(`${row}DiscountNew`, d.footer.DiscountNew ?? '')}${select(`${row}TaxNew`, TAX_OPTIONS, d.footer.TaxNew ?? '4')}${postBackLink(`${row}lnkInsertFooter`, '+')}</tr>`;
 		const actions = saved
-			? `<a id="PrintDocument" href="javascript:__doPostBack('ctl00$Content$PrintDocument','')">Imprimir</a>`
-			: `<a id="SaveDocument" href="javascript:__doPostBack('ctl00$Content$SaveDocument','')">Gravar</a>
+			? postBackLink('ctl00$Content$PrintDocument', 'Imprimir', ' id="PrintDocument"')
+			: `${postBackLink('ctl00$Content$SaveDocument', 'Gravar', ' id="SaveDocument"')}
 				<input type="submit" name="ctl00$Content$SaveDocumentBtn" value="" />
 				<input type="submit" name="ctl00$Content$DocumentSeriesChangeBtn" value="" />
 				<input type="submit" name="ctl00$Content$DocumentEntityBtn" value="" />
@@ -704,12 +707,17 @@ ${capable ? `<script type="text/javascript">Sys.WebForms.PageRequestManager._ini
 function loginPanel(error?: string) {
 	return `${message(error)}<input name="T_username" type="text" id="T_username" value="" />
 <input name="T_password" type="password" id="T_password" value="" />
-<a id="B_ok" href="javascript:__doPostBack('B_ok','')">Entrar</a>`;
+${postBackLink('B_ok', 'Entrar', ' id="B_ok"')}`;
+}
+
+/** The Client and Article pages of IT4Billing leave a `<div>` unclosed before `</section>`. */
+function sloppySection(content: string) {
+	return `<section><div class="content">${content}</section>`;
 }
 
 function clientPanel(error?: string, c?: FakeClient) {
 	const countryId = COUNTRIES.find(([, name]) => name === c?.country)?.[0] ?? '182';
-	return `${message(error)}
+	return sloppySection(`${message(error)}
 ${input('ctl00$Content$Fiscalnumber', c?.nif ?? '999999990', ' maxlength="25"')}
 ${select('ctl00$Content$Ddlcountries', COUNTRIES, countryId)}
 ${input('ctl00$Content$Fiscalname', c?.fiscalName ?? '', ' maxlength="150"')}
@@ -719,7 +727,7 @@ ${input('ctl00$Content$Postalcode', c?.postalCode ?? '0000-000', ' maxlength="25
 ${input('ctl00$Content$City', c?.city ?? 'N/D', ' maxlength="75"')}
 <input type="checkbox" name="ctl00$Content$Published" checked="checked" />
 <input type="file" name="ctl00$Content$Photo$FileUploadEdit" />
-<a href="javascript:__doPostBack('ctl00$Content$SaveClient','')">Gravar</a>`;
+${postBackLink('ctl00$Content$SaveClient', 'Gravar')}`);
 }
 
 function articlePanel(
@@ -733,7 +741,7 @@ function articlePanel(
 		})
 		.join('');
 	const row = ROW(3 + draft.rows.length);
-	return `${message(draft.message)}
+	return sloppySection(`${message(draft.message)}
 ${input('ctl00$Content$Internalcode', f.reference, ' maxlength="20"')}
 ${input('ctl00$Content$Name', f.name, ' maxlength="150"')}
 ${select(
@@ -767,8 +775,8 @@ ${select(
 	draft.taxId
 )}
 ${input(`${row}PriceNew`, '')}
-<a href="javascript:__doPostBack('${row}lnkInsertFooter','')">+</a>
-<a href="javascript:__doPostBack('ctl00$Content$SaveArticle','')">Gravar</a>`;
+${postBackLink(`${row}lnkInsertFooter`, '+')}
+${postBackLink('ctl00$Content$SaveArticle', 'Gravar')}`);
 }
 
 function message(text?: string) {
@@ -781,14 +789,29 @@ function input(name: string, value: string, extra = '') {
 	return `<input name="${name}" type="text" value="${esc(value)}"${extra} />`;
 }
 
+/** A postback link as IT4Billing writes it, with the quotes of the call as `&#39;`. */
+function postBackLink(target: string, text: string, attrs = '') {
+	return `<a${attrs} href="javascript:__doPostBack(&#39;${target}&#39;,&#39;&#39;)">${text}</a>`;
+}
+
 function select(name: string, options: [string, string][], selected: string, extra = '') {
 	const opts = options
 		.map(
 			([v, t]) =>
-				`<option value="${esc(v)}"${v === selected ? ' selected="selected"' : ''}>${esc(t)}</option>`
+				`<option value="${esc(v)}"${v === selected ? ' selected="selected"' : ''}>${htmlEncode(t)}</option>`
 		)
 		.join('');
 	return `<select name="${name}"${extra}>${opts}</select>`;
+}
+
+/** Option text as IT4Billing writes it: `'` and the Latin-1 letters as numeric entities. */
+function htmlEncode(s: string) {
+	return [...esc(s)]
+		.map((c) => {
+			const code = c.charCodeAt(0);
+			return c === "'" || (code >= 160 && code <= 255) ? `&#${code};` : c;
+		})
+		.join('');
 }
 
 function esc(s: string) {
